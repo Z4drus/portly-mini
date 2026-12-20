@@ -1,0 +1,4 @@
+interface:
+  display_name: "Portly"
+  short_description: "Run and inspect dev servers with Portly Mini"
+  default_prompt: "Use $portly to add, start, inspect, or troubleshoot a local dev server."

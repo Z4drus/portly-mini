@@ -1,0 +1,587 @@
+import Foundation
+
+// MARK: - Config model (what lives in ~/.config/portly/config.json)
+
+public struct ServerAction: Codable, Identifiable, Hashable {
+    public var name: String
+    public var command: String
+
+    public var id: String { name }
+
+    public init(name: String, command: String) {
+        self.name = name
+        self.command = command
+    }
+}
+
+public struct ServerConfig: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    /// Shell command, run through `zsh -lc` so PATH / nvm / mise are inherited.
+    public var command: String
+    /// Port the server is expected to listen on. Drives the TCP health check.
+    public var port: Int?
+    /// Working directory. Relative paths resolve against the project root.
+    public var directory: String?
+    public var env: [String: String]
+    /// Optional HTTP health check. Either a path ("/api/health") resolved against
+    /// http://127.0.0.1:<port>, or a full URL.
+    public var healthURL: String?
+    /// Expected HTTP status for the health URL. Any 2xx/3xx if nil.
+    public var healthStatus: Int?
+    /// When false, a crash leaves the server stopped instead of restarting it.
+    public var autoRestart: Bool
+    /// Maintenance commands that run beside the server without restarting it.
+    public var actions: [ServerAction]
+
+    public init(
+        id: String = ServerConfig.newID(),
+        name: String,
+        command: String,
+        port: Int? = nil,
+        directory: String? = nil,
+        env: [String: String] = [:],
+        healthURL: String? = nil,
+        healthStatus: Int? = nil,
+        autoRestart: Bool = true,
+        actions: [ServerAction] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.port = port
+        self.directory = directory
+        self.env = env
+        self.healthURL = healthURL
+        self.healthStatus = healthStatus
+        self.autoRestart = autoRestart
+        self.actions = actions
+    }
+
+    public static func newID() -> String { "srv_" + String(UUID().uuidString.prefix(8)).lowercased() }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ServerConfig.newID()
+        name = try c.decode(String.self, forKey: .name)
+        command = try c.decode(String.self, forKey: .command)
+        port = try c.decodeIfPresent(Int.self, forKey: .port)
+        directory = try c.decodeIfPresent(String.self, forKey: .directory)
+        env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+        healthURL = try c.decodeIfPresent(String.self, forKey: .healthURL)
+        healthStatus = try c.decodeIfPresent(Int.self, forKey: .healthStatus)
+        autoRestart = try c.decodeIfPresent(Bool.self, forKey: .autoRestart) ?? true
+        actions = try c.decodeIfPresent([ServerAction].self, forKey: .actions) ?? []
+    }
+}
+
+public enum MemoryLimitMode: String, Codable, Hashable, CaseIterable {
+    case inherit
+    case disabled
+    case custom
+}
+
+public enum MemorySize {
+    public static let minimumLimitBytes: UInt64 = 128 * 1_024 * 1_024
+    public static let maximumLimitBytes: UInt64 = 1_024 * 1_024 * 1_024 * 1_024
+
+    public static func parse(_ raw: String) -> UInt64? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: " ", with: "")
+        guard !normalized.isEmpty else { return nil }
+
+        let units: [(suffix: String, multiplier: Double)] = [
+            ("tib", 1_099_511_627_776), ("tb", 1_099_511_627_776), ("to", 1_099_511_627_776),
+            ("gib", 1_073_741_824), ("gb", 1_073_741_824), ("go", 1_073_741_824),
+            ("mib", 1_048_576), ("mb", 1_048_576), ("mo", 1_048_576),
+        ]
+        guard let unit = units.first(where: { normalized.hasSuffix($0.suffix) }) else { return nil }
+        let number = normalized.dropLast(unit.suffix.count)
+        guard let amount = Double(number), amount > 0 else { return nil }
+        let bytes = amount * unit.multiplier
+        guard bytes.isFinite, bytes >= Double(minimumLimitBytes), bytes <= Double(maximumLimitBytes) else {
+            return nil
+        }
+        return UInt64(bytes.rounded())
+    }
+
+    public static func display(_ bytes: UInt64) -> String {
+        let gibibyte: UInt64 = 1_073_741_824
+        let mebibyte: UInt64 = 1_048_576
+        if bytes >= gibibyte {
+            let value = Double(bytes) / Double(gibibyte)
+            return value.formatted(.number.precision(.fractionLength(value.rounded() == value ? 0 : 1))) + " GB"
+        }
+        return "\(bytes / mebibyte) MB"
+    }
+}
+
+public struct Project: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    /// Absolute path to the project root.
+    public var root: String
+    public var servers: [ServerConfig]
+    /// Inherit the global limit, explicitly disable it, or use a custom value.
+    public var memoryLimitMode: MemoryLimitMode
+    public var memoryLimitBytes: UInt64?
+
+    public init(
+        id: String = Project.newID(),
+        name: String,
+        root: String,
+        servers: [ServerConfig] = [],
+        memoryLimitMode: MemoryLimitMode = .inherit,
+        memoryLimitBytes: UInt64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.root = root
+        self.servers = servers
+        self.memoryLimitMode = memoryLimitMode
+        self.memoryLimitBytes = memoryLimitBytes
+    }
+
+    public static func newID() -> String { "prj_" + String(UUID().uuidString.prefix(8)).lowercased() }
+
+    /// Keys this model does not know, such as the `icon` and `color` the
+    /// Portly app kept for its sidebar, are skipped rather than refused.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? Project.newID()
+        name = try c.decode(String.self, forKey: .name)
+        root = try c.decode(String.self, forKey: .root)
+        servers = try c.decodeIfPresent([ServerConfig].self, forKey: .servers) ?? []
+        memoryLimitMode = try c.decodeIfPresent(MemoryLimitMode.self, forKey: .memoryLimitMode) ?? .inherit
+        memoryLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .memoryLimitBytes)
+    }
+
+    public func effectiveMemoryLimit(global: UInt64?) -> UInt64? {
+        switch memoryLimitMode {
+        case .inherit: return global
+        case .disabled: return nil
+        case .custom: return memoryLimitBytes
+        }
+    }
+}
+
+public struct PortlyConfig: Codable {
+    public var version: Int
+    /// Port of the local HTTP control API the CLI and agents talk to.
+    public var apiPort: Int
+    /// Seconds between health checks.
+    public var healthIntervalSeconds: Int
+    /// Consecutive failed restarts before a server is parked in `.failed`.
+    public var maxRestartAttempts: Int
+    /// Lines of scrollback kept in memory per server.
+    public var logBufferLines: Int
+    /// Per-server log file cap before rotation, in megabytes.
+    public var logFileMaxMB: Int
+    /// Default project footprint limit. Nil keeps automatic memory restarts off.
+    public var globalMemoryLimitBytes: UInt64?
+    /// When the configured port is busy, start on the next free one instead
+    /// of failing. The runtime reports the port it actually used.
+    public var autoSelectFreePort: Bool
+    /// Hours a managed server may run after its last explicit start or
+    /// restart before the daemon stops it. 0 turns the rule off.
+    public var maxRunHours: Double
+    /// Folder names removed from a server's working directory once that rule
+    /// has stopped it: build caches that grow while a dev server runs.
+    public var expiryCleanup: [String]
+    public var projects: [Project]
+
+    public static let defaultAPIPort = 7737
+    public static let defaultMaxRunHours: Double = 24
+    public static let defaultExpiryCleanup = [".next"]
+
+    public init(
+        version: Int = 1,
+        apiPort: Int = PortlyConfig.defaultAPIPort,
+        healthIntervalSeconds: Int = 10,
+        maxRestartAttempts: Int = 5,
+        logBufferLines: Int = 5000,
+        logFileMaxMB: Int = 10,
+        globalMemoryLimitBytes: UInt64? = nil,
+        autoSelectFreePort: Bool = true,
+        maxRunHours: Double = PortlyConfig.defaultMaxRunHours,
+        expiryCleanup: [String] = PortlyConfig.defaultExpiryCleanup,
+        projects: [Project] = []
+    ) {
+        self.version = version
+        self.apiPort = apiPort
+        self.healthIntervalSeconds = healthIntervalSeconds
+        self.maxRestartAttempts = maxRestartAttempts
+        self.logBufferLines = logBufferLines
+        self.logFileMaxMB = logFileMaxMB
+        self.globalMemoryLimitBytes = globalMemoryLimitBytes
+        self.autoSelectFreePort = autoSelectFreePort
+        self.maxRunHours = maxRunHours
+        self.expiryCleanup = expiryCleanup
+        self.projects = projects
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        apiPort = try c.decodeIfPresent(Int.self, forKey: .apiPort) ?? PortlyConfig.defaultAPIPort
+        healthIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .healthIntervalSeconds) ?? 10
+        maxRestartAttempts = try c.decodeIfPresent(Int.self, forKey: .maxRestartAttempts) ?? 5
+        logBufferLines = try c.decodeIfPresent(Int.self, forKey: .logBufferLines) ?? 5000
+        logFileMaxMB = try c.decodeIfPresent(Int.self, forKey: .logFileMaxMB) ?? 10
+        globalMemoryLimitBytes = try c.decodeIfPresent(UInt64.self, forKey: .globalMemoryLimitBytes)
+        autoSelectFreePort = try c.decodeIfPresent(Bool.self, forKey: .autoSelectFreePort) ?? true
+        maxRunHours = try c.decodeIfPresent(Double.self, forKey: .maxRunHours) ?? PortlyConfig.defaultMaxRunHours
+        expiryCleanup = try c.decodeIfPresent([String].self, forKey: .expiryCleanup) ?? PortlyConfig.defaultExpiryCleanup
+        projects = try c.decodeIfPresent([Project].self, forKey: .projects) ?? []
+    }
+
+    public func project(id: String) -> Project? { projects.first { $0.id == id } }
+
+    public func server(id: String) -> (project: Project, server: ServerConfig)? {
+        for p in projects {
+            if let s = p.servers.first(where: { $0.id == id }) { return (p, s) }
+        }
+        return nil
+    }
+
+    /// Resolves a user-supplied identifier to a server: exact id, or a
+    /// case-insensitive name match, optionally qualified as "project/server".
+    public func resolveServer(_ query: String) -> (project: Project, server: ServerConfig)? {
+        if let hit = server(id: query) { return hit }
+        let parts = query.split(separator: "/", maxSplits: 1).map(String.init)
+        if parts.count == 2 {
+            guard let p = resolveProject(parts[0]) else { return nil }
+            if let s = p.servers.first(where: { $0.name.caseInsensitiveCompare(parts[1]) == .orderedSame }) {
+                return (p, s)
+            }
+            return nil
+        }
+        for p in projects {
+            if let s = p.servers.first(where: { $0.name.caseInsensitiveCompare(query) == .orderedSame }) {
+                return (p, s)
+            }
+        }
+        return nil
+    }
+
+    public func resolveProject(_ query: String) -> Project? {
+        if let p = project(id: query) { return p }
+        return projects.first { $0.name.caseInsensitiveCompare(query) == .orderedSame }
+    }
+}
+
+// MARK: - Runtime state
+
+public enum ServerState: String, Codable, Hashable {
+    case stopped
+    case starting
+    case running
+    case unhealthy
+    case restarting
+    case failed
+}
+
+public struct ServerStatus: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var projectID: String
+    public var projectName: String
+    public var command: String
+    public var port: Int?
+    public var directory: String
+    public var state: ServerState
+    public var pid: Int32?
+    public var startedAt: Date?
+    public var restartCount: Int
+    public var lastExitCode: Int32?
+    public var lastError: String?
+    public var healthy: Bool
+    public var url: String?
+    public var cpuPercent: Double?
+    /// Total physical footprint, including compressed and swapped owned pages.
+    public var memoryBytes: UInt64?
+    /// Portion of the process tree currently resident in RAM.
+    public var residentMemoryBytes: UInt64?
+    public var processCount: Int?
+    /// The port from the configuration when the server had to start elsewhere.
+    public var configuredPort: Int?
+    /// Every TCP port the process tree listens on, beyond the primary one.
+    public var extraPorts: [Int]?
+    /// When the run limit (`maxRunHours`) will stop this running server.
+    public var stopsAt: Date?
+    /// Why the run limit stopped this server, until it is started again.
+    public var stopReason: String?
+
+    public init(
+        id: String, name: String, projectID: String, projectName: String,
+        command: String, port: Int?, directory: String, state: ServerState,
+        pid: Int32?, startedAt: Date?, restartCount: Int, lastExitCode: Int32?,
+        lastError: String?, healthy: Bool, url: String?,
+        cpuPercent: Double? = nil, memoryBytes: UInt64? = nil,
+        residentMemoryBytes: UInt64? = nil, processCount: Int? = nil,
+        configuredPort: Int? = nil, extraPorts: [Int]? = nil,
+        stopsAt: Date? = nil, stopReason: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.projectID = projectID
+        self.projectName = projectName
+        self.command = command
+        self.port = port
+        self.directory = directory
+        self.state = state
+        self.pid = pid
+        self.startedAt = startedAt
+        self.restartCount = restartCount
+        self.lastExitCode = lastExitCode
+        self.lastError = lastError
+        self.healthy = healthy
+        self.url = url
+        self.cpuPercent = cpuPercent
+        self.memoryBytes = memoryBytes
+        self.residentMemoryBytes = residentMemoryBytes
+        self.processCount = processCount
+        self.configuredPort = configuredPort
+        self.extraPorts = extraPorts
+        self.stopsAt = stopsAt
+        self.stopReason = stopReason
+    }
+}
+
+public struct ProjectStatus: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var root: String
+    public var servers: [ServerStatus]
+    public var memoryLimitMode: MemoryLimitMode
+    public var memoryLimitBytes: UInt64?
+    public var effectiveMemoryLimitBytes: UInt64?
+    public var lastMemoryRestartAt: Date?
+    public var lastMemoryRestartBytes: UInt64?
+
+    public init(
+        id: String,
+        name: String,
+        root: String,
+        servers: [ServerStatus],
+        memoryLimitMode: MemoryLimitMode = .inherit,
+        memoryLimitBytes: UInt64? = nil,
+        effectiveMemoryLimitBytes: UInt64? = nil,
+        lastMemoryRestartAt: Date? = nil,
+        lastMemoryRestartBytes: UInt64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.root = root
+        self.servers = servers
+        self.memoryLimitMode = memoryLimitMode
+        self.memoryLimitBytes = memoryLimitBytes
+        self.effectiveMemoryLimitBytes = effectiveMemoryLimitBytes
+        self.lastMemoryRestartAt = lastMemoryRestartAt
+        self.lastMemoryRestartBytes = lastMemoryRestartBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        root = try container.decode(String.self, forKey: .root)
+        servers = try container.decode([ServerStatus].self, forKey: .servers)
+        memoryLimitMode = try container.decodeIfPresent(MemoryLimitMode.self, forKey: .memoryLimitMode) ?? .inherit
+        memoryLimitBytes = try container.decodeIfPresent(UInt64.self, forKey: .memoryLimitBytes)
+        effectiveMemoryLimitBytes = try container.decodeIfPresent(UInt64.self, forKey: .effectiveMemoryLimitBytes)
+        lastMemoryRestartAt = try container.decodeIfPresent(Date.self, forKey: .lastMemoryRestartAt)
+        lastMemoryRestartBytes = try container.decodeIfPresent(UInt64.self, forKey: .lastMemoryRestartBytes)
+    }
+}
+
+// MARK: - Temporary jobs
+
+/// Where a temporary job stands. Only `running` is not final.
+public enum TemporaryJobState: String, Codable, Hashable {
+    case running
+    case succeeded
+    case failed
+    case timedOut
+    case stopped
+
+    public var isFinished: Bool { self != .running }
+}
+
+/// One bounded command an agent asked Portly to supervise: a build, a test
+/// run, a preview server for a minute. Never a project, never written to
+/// `config.json`; forgotten an hour after it ends.
+public struct TemporaryJobStatus: Codable, Identifiable, Hashable {
+    public var id: String
+    public var name: String
+    public var command: String
+    public var directory: String
+    public var state: TemporaryJobState
+    public var pid: Int32?
+    public var startedAt: Date?
+    public var finishedAt: Date?
+    public var timeoutSeconds: Int
+    public var deadline: Date?
+    public var exitCode: Int32?
+    public var error: String?
+    /// The port the job was asked to watch, exported to it as `PORT`.
+    public var port: Int?
+    /// `http://localhost:<port>` once something listens on that port.
+    public var url: String?
+
+    public init(
+        id: String,
+        name: String,
+        command: String,
+        directory: String,
+        state: TemporaryJobState,
+        pid: Int32?,
+        startedAt: Date?,
+        finishedAt: Date?,
+        timeoutSeconds: Int,
+        deadline: Date?,
+        exitCode: Int32?,
+        error: String?,
+        port: Int? = nil,
+        url: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.directory = directory
+        self.state = state
+        self.pid = pid
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.timeoutSeconds = timeoutSeconds
+        self.deadline = deadline
+        self.exitCode = exitCode
+        self.error = error
+        self.port = port
+        self.url = url
+    }
+
+    public var elapsedSeconds: TimeInterval? {
+        guard let startedAt else { return nil }
+        return (finishedAt ?? Date()).timeIntervalSince(startedAt)
+    }
+
+    /// What `portly wait` exits with: the command's own code, `124` for a
+    /// timeout as `timeout(1)` does, `130` for an explicit stop.
+    public var processExitCode: Int32 {
+        switch state {
+        case .succeeded: return 0
+        case .timedOut: return 124
+        case .stopped: return 130
+        case .failed: return exitCode.flatMap { $0 == 0 ? nil : $0 } ?? 1
+        case .running: return 0
+        }
+    }
+}
+
+/// How long a temporary job may run: `30s`, `10m`, `2h`, or plain seconds.
+public enum TemporaryTimeout {
+    public static let defaultSeconds = 30 * 60
+    public static let maximumSeconds = 7 * 24 * 60 * 60
+
+    public static func parse(_ raw: String) -> Int? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+
+        let multiplier: Double
+        let number: Substring
+        switch value.last {
+        case "s": multiplier = 1; number = value.dropLast()
+        case "m": multiplier = 60; number = value.dropLast()
+        case "h": multiplier = 3_600; number = value.dropLast()
+        default: multiplier = 1; number = Substring(value)
+        }
+        guard let amount = Double(number), amount > 0 else { return nil }
+        let seconds = Int(ceil(amount * multiplier))
+        guard seconds <= maximumSeconds else { return nil }
+        return seconds
+    }
+
+    public static func display(_ seconds: Int) -> String {
+        if seconds.isMultiple(of: 3_600) { return "\(seconds / 3_600)h" }
+        if seconds.isMultiple(of: 60) { return "\(seconds / 60)m" }
+        return "\(seconds)s"
+    }
+}
+
+public struct PortlyStatus: Codable {
+    public var version: String
+    public var apiPort: Int
+    public var globalMemoryLimitBytes: UInt64?
+    public var projects: [ProjectStatus]
+    /// Commands supervised for agents during this daemon's life. Not
+    /// projects: they never persist in `config.json`.
+    public var temporaryJobs: [TemporaryJobStatus]
+
+    public init(
+        version: String,
+        apiPort: Int,
+        globalMemoryLimitBytes: UInt64? = nil,
+        projects: [ProjectStatus],
+        temporaryJobs: [TemporaryJobStatus] = []
+    ) {
+        self.version = version
+        self.apiPort = apiPort
+        self.globalMemoryLimitBytes = globalMemoryLimitBytes
+        self.projects = projects
+        self.temporaryJobs = temporaryJobs
+    }
+
+    /// An older Portly answers without the jobs; the CLI keeps talking to it.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(String.self, forKey: .version)
+        apiPort = try container.decode(Int.self, forKey: .apiPort)
+        globalMemoryLimitBytes = try container.decodeIfPresent(UInt64.self, forKey: .globalMemoryLimitBytes)
+        projects = try container.decode([ProjectStatus].self, forKey: .projects)
+        temporaryJobs = try container.decodeIfPresent([TemporaryJobStatus].self, forKey: .temporaryJobs) ?? []
+    }
+}
+
+public struct PortOccupant: Codable, Hashable {
+    public var port: Int
+    public var pid: Int32
+    public var command: String
+    public var user: String
+    /// True when the listener is one of Portly's own supervised servers.
+    public var ownedByPortly: Bool
+    public var serverID: String?
+    /// Docker Desktop owns the host listener for published container ports.
+    /// These fields identify the actual container Portly can stop safely.
+    public var dockerContainerID: String?
+    public var dockerContainerName: String?
+    public var dockerComposeProject: String?
+    public var dockerComposeService: String?
+
+    public init(
+        port: Int,
+        pid: Int32,
+        command: String,
+        user: String,
+        ownedByPortly: Bool,
+        serverID: String?,
+        dockerContainerID: String? = nil,
+        dockerContainerName: String? = nil,
+        dockerComposeProject: String? = nil,
+        dockerComposeService: String? = nil
+    ) {
+        self.port = port
+        self.pid = pid
+        self.command = command
+        self.user = user
+        self.ownedByPortly = ownedByPortly
+        self.serverID = serverID
+        self.dockerContainerID = dockerContainerID
+        self.dockerContainerName = dockerContainerName
+        self.dockerComposeProject = dockerComposeProject
+        self.dockerComposeService = dockerComposeService
+    }
+}
